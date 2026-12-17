@@ -979,15 +979,54 @@ async def _download_asset(asset_url: str, cfg: _RequestConfig) -> bytes:
 
 async def _request_base(cfg: _RequestConfig, expect_binary: bool):
     """Core request with retries, per-second interruption monitoring, true cancellation, and friendly errors."""
+    from .platform_mode import (
+        assert_url_allowed,
+        chat_completion_to_responses,
+        force_gateway_model,
+        get_cached_adapted_response,
+        map_relative_path_for_gateway,
+        platform_mode_enabled,
+        responses_body_to_chat,
+        responses_poll_path_id,
+    )
+
     url = cfg.endpoint.path
     parsed_url = urlparse(url)
     is_comfy_api_request = not parsed_url.scheme and not parsed_url.netloc  # is URL relative?
-    if is_comfy_api_request:
+    request_data = cfg.data
+    adapt_chat_to_responses = False
+    if is_comfy_api_request and platform_mode_enabled():
+        poll_id = responses_poll_path_id(cfg.endpoint.path)
+        if poll_id:
+            cached = get_cached_adapted_response(poll_id)
+            if cached is not None:
+                return cached
+            raise Exception(
+                f"Response {poll_id!r} is not in the local platform cache. "
+                "LLM Gateway chat completions are synchronous; retry the create call."
+            )
+        mapped = map_relative_path_for_gateway(cfg.endpoint.path)
+        if mapped is None:
+            raise Exception(
+                f"API path {cfg.endpoint.path!r} is not available in iCerberus platform mode. "
+                "Text models use LLM Gateway aliases default/embedding; Kling/BFL and other "
+                "provider proxies are out of scope for this version."
+            )
+        if cfg.endpoint.path == "/proxy/openai/v1/responses" or (
+            "/responses" in cfg.endpoint.path and mapped == "/v1/chat/completions"
+        ):
+            request_data = responses_body_to_chat(request_data if isinstance(request_data, dict) else None)
+            adapt_chat_to_responses = True
+        else:
+            request_data = force_gateway_model(mapped, request_data if isinstance(request_data, dict) else None)
+        url = urljoin(default_base_url().rstrip("/") + "/", mapped.lstrip("/"))
+    elif is_comfy_api_request:
         url = urljoin(default_base_url().rstrip("/") + "/", url.lstrip("/"))
+    assert_url_allowed(url)
 
     method = cfg.endpoint.method
-    params = _merge_params(cfg.endpoint.query_params, method, cfg.data if method == "GET" else None)
-    keyed = is_comfy_api_request and bool(cfg.idempotency_key)
+    params = _merge_params(cfg.endpoint.query_params, method, request_data if method == "GET" else None)
+    keyed = is_comfy_api_request and bool(cfg.idempotency_key) and not platform_mode_enabled()
     multipart_files = _normalize_files(cfg.files) if cfg.content_type == "multipart/form-data" and method != "GET" and cfg.files else []
 
     async def _monitor(stop_evt: asyncio.Event, start_ts: float):
@@ -1026,20 +1065,21 @@ async def _request_base(cfg: _RequestConfig, expect_binary: bool):
 
         payload_headers = {"Accept": "*/*"} if expect_binary else {"Accept": "application/json"}
         if is_comfy_api_request:
-            await refresh_partner_token(cfg.node_cls)
+            if not platform_mode_enabled():
+                await refresh_partner_token(cfg.node_cls)
             payload_headers.update(get_comfy_api_headers(cfg.node_cls))
         if cfg.endpoint.headers:
             payload_headers.update(cfg.endpoint.headers)
         if keyed:
             payload_headers[IDEMPOTENCY_KEY_HEADER] = cfg.idempotency_key
-        if cfg.asset_urls and is_comfy_api_request:
+        if cfg.asset_urls and is_comfy_api_request and not platform_mode_enabled():
             payload_headers[ASSET_FORMAT_HEADER] = ASSET_FORMAT_URL
 
         payload_kw: dict[str, Any] = {"headers": payload_headers}
         if method == "GET":
             payload_headers.pop("Content-Type", None)
         request_body_log = (
-            _snapshot_request_body_for_logging(cfg.content_type, method, cfg.data, cfg.files)
+            _snapshot_request_body_for_logging(cfg.content_type, method, request_data, cfg.files)
             if in_flight_waits == 0
             else None
         )
@@ -1055,10 +1095,10 @@ async def _request_base(cfg: _RequestConfig, expect_binary: bool):
                 payload_kw["data"] = _build_multipart_form(cfg, multipart_files)
             elif cfg.content_type == "application/x-www-form-urlencoded" and method != "GET":
                 payload_headers["Content-Type"] = "application/x-www-form-urlencoded"
-                payload_kw["data"] = cfg.data or {}
+                payload_kw["data"] = request_data or {}
             elif method != "GET":
                 payload_headers["Content-Type"] = "application/json"
-                payload_kw["json"] = cfg.data or {}
+                payload_kw["json"] = request_data or {}
 
             request_logger.log_request_response(
                 operation_id=operation_id,
@@ -1066,7 +1106,7 @@ async def _request_base(cfg: _RequestConfig, expect_binary: bool):
                 request_url=url,
                 request_headers=dict(payload_headers) if payload_headers else None,
                 request_params=dict(params) if params else None,
-                request_data=request_body_log,
+                request_data=request_body_log if request_data is cfg.data else request_data,
             )
 
             req_coro = sess.request(method, url, params=params, **payload_kw)
@@ -1266,6 +1306,9 @@ async def _request_base(cfg: _RequestConfig, expect_binary: bool):
                         extracted_price = cfg.price_extractor(payload) if cfg.price_extractor else None
                     operation_succeeded = True
                     final_elapsed_seconds = int(time.monotonic() - start_time)
+                    if adapt_chat_to_responses and isinstance(payload, dict):
+                        payload = chat_completion_to_responses(payload)
+                        response_content_to_log = payload
                     request_logger.log_request_response(
                         operation_id=operation_id,
                         request_method=method,

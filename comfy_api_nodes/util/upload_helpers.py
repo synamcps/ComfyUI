@@ -199,7 +199,16 @@ async def upload_file_to_comfyapi(
     wait_label: str | None = "Uploading",
     progress_origin_ts: float | None = None,
 ) -> str:
-    """Uploads a single file to ComfyUI API and returns its download URL."""
+    """Uploads a single file to ComfyUI API and returns its download URL.
+
+    In iCerberus platform mode, writes to the mounted output directory (Syna S3)
+    and returns a ``file://`` URI — no HTTP call to Comfy.org storage.
+    """
+    from .platform_mode import platform_mode_enabled
+
+    if platform_mode_enabled():
+        return _upload_file_to_mounted_output(file_bytes_io, filename)
+
     if upload_mime_type is None:
         request_object = UploadRequest(file_name=filename)
     else:
@@ -221,6 +230,23 @@ async def upload_file_to_comfyapi(
         progress_origin_ts=progress_origin_ts,
     )
     return create_resp.download_url
+
+
+def _upload_file_to_mounted_output(file_bytes_io: BytesIO, filename: str) -> str:
+    """Persist bytes under the Comfy output dir (S3 mount in Docker agents)."""
+    import os
+    from pathlib import Path
+
+    from folder_paths import get_output_directory
+
+    safe_name = os.path.basename(filename) or "upload.bin"
+    upload_dir = Path(get_output_directory()) / "uploads"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    dest = upload_dir / f"{uuid.uuid4().hex}_{safe_name}"
+    with contextlib.suppress(Exception):
+        file_bytes_io.seek(0)
+    dest.write_bytes(file_bytes_io.read())
+    return dest.resolve().as_uri()
 
 
 async def upload_file(

@@ -61,12 +61,37 @@ async def download_url_to_bytesio(
     if not isinstance(dest, (str, Path)) and not hasattr(dest, "write"):
         raise ValueError("dest must be a path (str|Path) or a binary-writable object providing .write().")
 
+    from .platform_mode import assert_url_allowed, platform_mode_enabled
+
     attempt = 0
     delay = retry_delay
     headers: dict[str, str] = {}
 
     parsed_url = urlparse(url)
+    # Local file from platform-mode S3 mount uploads (file://…).
+    if parsed_url.scheme == "file":
+        from pathlib import Path
+
+        path = Path(parsed_url.path)
+        if not path.is_file():
+            raise FileNotFoundError(f"Mounted upload missing: {path}")
+        data = path.read_bytes()
+        if isinstance(dest, BytesIO):
+            dest.seek(0)
+            dest.truncate(0)
+            dest.write(data)
+            dest.seek(0)
+        elif hasattr(dest, "write"):
+            dest.write(data)
+        else:
+            Path(dest).write_bytes(data)
+        return
+
     if not parsed_url.scheme and not parsed_url.netloc:  # is URL relative?
+        if platform_mode_enabled():
+            raise RuntimeError(
+                f"Relative download path {url!r} is not available in iCerberus platform mode."
+            )
         if cls is None:
             raise ValueError("For relative 'cloud' paths, the `cls` parameter is required.")
         url = urljoin(default_base_url().rstrip("/") + "/", url.lstrip("/"))
@@ -75,6 +100,8 @@ async def download_url_to_bytesio(
         except asyncio.CancelledError:
             raise ProcessingInterrupted("Task cancelled") from None
         headers = get_comfy_api_headers(cls)
+
+    assert_url_allowed(url)
 
     while True:
         attempt += 1

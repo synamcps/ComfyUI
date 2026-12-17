@@ -1,0 +1,20 @@
+.git
+.github
+**/__pycache__
+**/*.pyc
+.pytest_cache
+.venv
+venv
+# Root data dirs only. A bare "models" also drops comfy/ldm/models.
+/output
+/input
+/temp
+/user
+/models
+/custom_nodes
+*.md
+!README.md
+/tests
+/tests-unit
+.cursor
+agent-transcripts

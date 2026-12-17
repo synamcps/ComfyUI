@@ -193,6 +193,10 @@ async def renew_rejected_partner_token(authorization: str | None) -> bool:
 
 
 def get_auth_header(node_cls: type[IO.ComfyNode]) -> dict[str, str]:
+    from .platform_mode import platform_auth_header, platform_mode_enabled
+
+    if platform_mode_enabled():
+        return platform_auth_header()
     token = node_cls.hidden.auth_token_comfy_org
     if token:
         claims = _partner_token_claims(token)
@@ -234,6 +238,10 @@ def get_comfy_api_headers(node_cls: type[IO.ComfyNode]) -> dict[str, str]:
 
 
 def default_base_url() -> str:
+    from .platform_mode import llm_gateway_url, platform_mode_enabled
+
+    if platform_mode_enabled():
+        return llm_gateway_url()
     return normalize_comfy_api_base(getattr(args, "comfy_api_base", "https://api.comfy.org"))
 
 

@@ -395,6 +395,10 @@ class PromptServer():
                 self.sockets_metadata.pop(sid, None)
             return ws
 
+        @routes.get("/healthz")
+        async def get_healthz(request):
+            return web.Response(text="ok", content_type="text/plain")
+
         @routes.get("/")
         async def get_root(request):
             response = web.FileResponse(os.path.join(self.web_root, "index.html"))
